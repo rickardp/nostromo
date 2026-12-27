@@ -41,6 +41,6 @@ Usage:
                             evict idle build-dirs now
   nostromo gc --auto        build-triggered maintenance: account, enforce limits
 
-Config: ~/.config/nostromo/config.toml (store, max_size, min_free_space, min_idle, keep_recent,\n        min_eviction_gain)
+Config: ~/.config/nostromo/config.toml (store, max_size, min_free_space, min_idle, keep_recent,\n        min_eviction_gain, rustc_wrapper)
 No seeding/tracking for one command: NOSTROMO_DISABLE=1 cargo ...
 ";

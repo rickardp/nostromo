@@ -11,8 +11,8 @@
 //! # <<< nostromo <<<
 //! ```
 //!
-//! An existing `build-dir` line in `[build]` is commented out (and restored by `--uninstall`);
-//! an existing `rustc-wrapper` is never replaced. Creates the store; cleanup is started
+//! Existing `build-dir` and `rustc-wrapper` lines are commented out (and restored by
+//! `--uninstall`); the wrapper keeps running as nostromo's `rustc_wrapper` (ADR-004). Creates the store; cleanup is started
 //! by Cargo wrappers in their existing permission context.
 
 use crate::config::Config;
@@ -81,7 +81,7 @@ pub fn strip_block(text: &str) -> String {
 }
 
 /// `text` with nostromo's settings installed. Errors (without changing anything) when the
-/// result would not set exactly these values, e.g. a foreign `rustc-wrapper`.
+/// result would not set exactly these values. Existing values are commented out.
 pub fn with_block(text: &str, build_dir: &str, wrapper: &str) -> Result<String, String> {
     let base = strip_block(text);
     let body = format!("{BEGIN}\nbuild-dir = {}\nrustc-wrapper = {}\n{END}\n", toml_str(build_dir), toml_str(wrapper));
@@ -95,14 +95,6 @@ pub fn with_block(text: &str, build_dir: &str, wrapper: &str) -> Result<String, 
         let root_dotted = !in_build && key_of(line).is_some_and(|k| k == "build.build-dir" || k == "build.rustc-wrapper");
         let in_table = in_build && key_of(line).is_some_and(|k| k == "build-dir" || k == "rustc-wrapper");
         if root_dotted || in_table {
-            let k = key_of(line).unwrap_or_default();
-            if k.ends_with("rustc-wrapper") {
-                return Err(format!(
-                    "Cargo's config already sets a rustc wrapper ({}). nostromo needs `build.rustc-wrapper`; \
-                     remove that line (or chain the other wrapper yourself) and run `nostromo init` again",
-                    line.trim()
-                ));
-            }
             out.push_str(DISABLED);
             out.push_str(line);
             if !line.ends_with('\n') {
@@ -144,32 +136,53 @@ fn read_or_empty(p: &Path) -> io::Result<String> {
     }
 }
 
-/// Sets `store = "<path>"` in the nostromo config file, keeping every other line (and comments).
-fn write_store_config(path: &Path, store: &Path) -> Result<(), String> {
-    let text = read_or_empty(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let line = format!("store = {}", toml_str(&store.display().to_string()));
-    let mut replaced = false;
+/// The `build.rustc-wrapper` set in Cargo config `text` (read from `file`), as nostromo can run it.
+/// Cargo resolves a relative path against the parent of the config file's directory.
+fn cargo_wrapper(text: &str, file: &Path) -> Option<String> {
+    let t: toml::Table = toml::from_str(text).ok()?;
+    let w = t.get("build")?.get("rustc-wrapper")?.as_str().filter(|w| !w.is_empty())?;
+    if w.contains('/') && !Path::new(w).is_absolute() {
+        return Some(file.parent()?.parent()?.join(w).display().to_string());
+    }
+    Some(w.to_string())
+}
+
+fn is_self(program: &str) -> bool {
+    let found = util::find_program(Path::new(program)).and_then(|p| p.canonicalize().ok());
+    found.is_some() && found == crate::wrapper::self_exe()
+}
+
+/// `text` (nostromo's config) with `key` set to a string, or removed. Every other line is kept.
+fn with_key(text: &str, key: &str, value: Option<&str>) -> String {
+    let mut line = value.map(|v| format!("{key} = {}", toml_str(v)));
     let mut out: Vec<String> = Vec::new();
     for l in text.lines() {
-        let t = l.trim_start();
-        let is_store = t.strip_prefix("store").is_some_and(|r| r.trim_start().starts_with('='));
-        if is_store && !replaced {
-            out.push(line.clone());
-            replaced = true;
-        } else if !is_store {
+        if key_of(l).as_deref() == Some(key) {
+            out.extend(line.take());
+        } else {
             out.push(l.to_string());
         }
     }
-    if !replaced {
-        out.insert(0, line);
+    if let Some(l) = line {
+        out.insert(0, l);
     }
-    let mut s = out.join("\n");
-    s.push('\n');
+    out.iter().map(|l| format!("{l}\n")).collect()
+}
+
+fn write_config_key(path: &Path, key: &str, value: Option<&str>) -> Result<(), String> {
+    let text = read_or_empty(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let s = with_key(&text, key, value);
     toml::from_str::<toml::Table>(&s).map_err(|e| format!("{} would not be valid TOML: {e}", path.display()))?;
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
     }
     util::write_atomic(path, s.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// `rustc_wrapper` in nostromo's config file, as written. `Some("")` means explicitly none.
+fn configured_wrapper(path: &Path) -> Option<String> {
+    let t: toml::Table = toml::from_str(&read_or_empty(path).ok()?).ok()?;
+    t.get("rustc_wrapper")?.as_str().map(str::to_string)
 }
 
 /// The path written as `rustc-wrapper`: the executable as invoked (a stable symlink such as
@@ -219,7 +232,19 @@ fn run_uninstall() -> i32 {
             let stripped = strip_block(&text);
             if stripped != text {
                 match util::write_atomic(&f, stripped.as_bytes()) {
-                    Ok(()) => println!("removed nostromo's settings from {}", f.display()),
+                    Ok(()) => {
+                        println!("removed nostromo's settings from {}", f.display());
+                        // Cargo runs this wrapper itself again: forget the copy `init` made.
+                        let cfg = Config::config_path();
+                        let restored = cargo_wrapper(&stripped, &f);
+                        if restored.is_some()
+                            && restored == configured_wrapper(&cfg)
+                            && let Err(e) = write_config_key(&cfg, "rustc_wrapper", None)
+                        {
+                            eprintln!("nostromo: {e}");
+                            rc = 1;
+                        }
+                    }
                     Err(e) => {
                         eprintln!("nostromo: cannot update {}: {e}", f.display());
                         rc = 1;
@@ -285,7 +310,7 @@ fn run_install(store_arg: Option<PathBuf>, allow_no_cow: bool) -> i32 {
         }
     };
     if let Some(s) = &store_arg {
-        if let Err(e) = write_store_config(&cfg.path, s) { eprintln!("nostromo: {e}"); return 1; }
+        if let Err(e) = write_config_key(&cfg.path, "store", Some(&s.display().to_string())) { eprintln!("nostromo: {e}"); return 1; }
     }
     if allow_no_cow {
         let text = match read_or_empty(&cfg.path) {
@@ -299,6 +324,20 @@ fn run_install(store_arg: Option<PathBuf>, allow_no_cow: bool) -> i32 {
         table.insert("allow_no_cow".into(), toml::Value::Boolean(true));
         if let Err(e) = util::write_atomic(&cfg.path, toml::to_string(&table).unwrap().as_bytes()) {
             eprintln!("nostromo: {e}"); return 1;
+        }
+    }
+    // Before Cargo's config stops naming the wrapper, so that it is never lost.
+    if let Some(w) = cargo_wrapper(&strip_block(&text), &f).filter(|w| !is_self(w)) {
+        match configured_wrapper(&cfg.path) {
+            None => {
+                if let Err(e) = write_config_key(&cfg.path, "rustc_wrapper", Some(&w)) {
+                    eprintln!("nostromo: {e}");
+                    return 1;
+                }
+                println!("rustc wrapper: {w} now runs through nostromo (rustc_wrapper in {})", cfg.path.display());
+            }
+            Some(c) if c == w => {}
+            Some(c) => println!("rustc wrapper: keeping rustc_wrapper = {c:?} from {}; Cargo's {w:?} is not used", cfg.path.display()),
         }
     }
     if new != text {
@@ -315,7 +354,7 @@ fn run_install(store_arg: Option<PathBuf>, allow_no_cow: bool) -> i32 {
     }
     println!("cargo config: {} (build-dir in the store, rustc-wrapper = {})", f.display(), exe.display());
     if new.contains(DISABLED) {
-        println!("  an existing build-dir setting was commented out; `nostromo init --uninstall` restores it");
+        println!("  existing build-dir or rustc-wrapper settings were commented out; `nostromo init --uninstall` restores them");
     }
 
     println!("store: {}", store.root.display());
@@ -368,11 +407,34 @@ mod tests {
     }
 
     #[test]
-    fn dotted_root_keys_and_foreign_wrapper() {
+    fn dotted_root_keys_and_existing_wrapper() {
         let user = "build.build-dir = \"/old\"\n";
         let a = with_block(user, BD, W).unwrap();
         assert_eq!(strip_block(&a).trim_end(), user.trim_end());
-        assert!(with_block("[build]\nrustc-wrapper = \"sccache\"\n", BD, W).is_err());
-        assert!(with_block("build.rustc-wrapper = \"sccache\"\n", BD, W).is_err());
+        for user in ["[build]\nrustc-wrapper = \"sccache\" # mine\n", "build.rustc-wrapper = \"sccache\"\n"] {
+            let a = with_block(user, BD, W).unwrap();
+            assert_eq!(cargo_wrapper(&a, Path::new("/h/.cargo/config.toml")).as_deref(), Some(W));
+            assert_eq!(strip_block(&a).trim_end(), user.trim_end());
+            assert_eq!(with_block(&a, BD, W).unwrap(), a);
+        }
+    }
+
+    #[test]
+    fn reads_wrapper_like_cargo() {
+        let w = |v: &str| cargo_wrapper(&format!("[build]\nrustc-wrapper = {v:?}\n"), Path::new("/h/.cargo/config.toml"));
+        assert_eq!(w("sccache").as_deref(), Some("sccache"));
+        assert_eq!(w("/opt/sccache").as_deref(), Some("/opt/sccache"));
+        assert_eq!(w("tools/w").as_deref(), Some("/h/tools/w"));
+        assert_eq!(w(""), None);
+        assert_eq!(cargo_wrapper("[build]\njobs = 1\n", Path::new("/h/.cargo/config.toml")), None);
+    }
+
+    #[test]
+    fn config_key_edits_keep_other_lines() {
+        let text = "# mine\nstore = \"/a\"\nkeep_recent = 3 # c\n";
+        let a = with_key(text, "rustc_wrapper", Some("/w"));
+        assert_eq!(a, format!("rustc_wrapper = \"/w\"\n{text}"));
+        assert_eq!(with_key(&a, "rustc_wrapper", None), text);
+        assert_eq!(with_key(text, "store", Some("/b")), text.replace("/a", "/b"));
     }
 }

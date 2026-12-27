@@ -18,6 +18,7 @@ struct RawConfig {
     min_idle: Option<String>,
     keep_recent: Option<usize>,
     min_eviction_gain: Option<String>,
+    rustc_wrapper: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -37,6 +38,8 @@ pub struct Config {
     pub keep_recent: usize,
     /// Skip evicting a build-dir that would free less than this (clones share blocks). 100 MB.
     pub min_eviction_gain: u64,
+    /// Another rustc wrapper to run after nostromo's hook: an absolute path or a name on `PATH`.
+    pub rustc_wrapper: Option<PathBuf>,
 }
 
 /// Limits resolved against the store volume.
@@ -78,6 +81,13 @@ impl Config {
         if !store.is_absolute() {
             return Err(format!("store must be an absolute path: {}", store.display()));
         }
+        let rustc_wrapper = raw.rustc_wrapper.as_deref().filter(|w| !w.is_empty()).map(expand_tilde);
+        if let Some(w) = &rustc_wrapper
+            && !w.is_absolute()
+            && w.components().count() != 1
+        {
+            return Err(format!("rustc_wrapper must be an absolute path or a program name: {}", w.display()));
+        }
         Ok(Config {
             path,
             store,
@@ -91,6 +101,7 @@ impl Config {
                 Some(SizeSpec::Bytes(b)) => b,
                 Some(SizeSpec::Percent(_)) => return Err("min_eviction_gain must be a size, not a percentage".into()),
             },
+            rustc_wrapper,
         })
     }
 
@@ -147,6 +158,18 @@ mod tests {
         assert_eq!(c.keep_recent, 1);
         assert!(parse("stor = \"/s\"").is_err());
         assert!(parse("store = \"relative\"").is_err());
+    }
+
+    #[test]
+    fn chained_wrapper() {
+        let w = |v: &str| parse(&format!("store = \"/s\"\nrustc_wrapper = \"{v}\"")).map(|c| c.rustc_wrapper);
+        assert_eq!(parse("store = \"/s\"").unwrap().rustc_wrapper, None);
+        assert_eq!(w("").unwrap(), None);
+        assert_eq!(w("sccache").unwrap(), Some(PathBuf::from("sccache")));
+        assert_eq!(w("/opt/my tools/w").unwrap(), Some(PathBuf::from("/opt/my tools/w")));
+        assert_eq!(w("~/bin/w").unwrap(), Some(util::home().join("bin/w")));
+        assert!(w("bin/w").is_err());
+        assert!(w("./w").is_err());
     }
 }
 

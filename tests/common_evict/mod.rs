@@ -63,6 +63,7 @@ impl Lab {
             min_idle: Duration::from_secs(0),
             keep_recent: 0,
             min_eviction_gain: 100_000_000,
+            rustc_wrapper: None,
         }
     }
 }

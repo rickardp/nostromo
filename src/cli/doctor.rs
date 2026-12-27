@@ -75,6 +75,7 @@ pub fn main(args: &[String]) -> i32 {
     let store = Store::new(cfg.store.clone());
     check_cargo(&mut r);
     check_cargo_config(&mut r, &store);
+    check_chained_wrapper(&mut r, &cfg);
     check_effective(&mut r, &store);
     check_store(&mut r, &cfg, &store);
     if r.failed { 1 } else { 0 }
@@ -132,11 +133,23 @@ fn check_cargo_config(r: &mut Report, store: &Store) {
         ("CARGO_BUILD_BUILD_DIR", "overrides build-dir: builds bypass the store"),
         ("RUSTC_WRAPPER", "overrides rustc-wrapper: builds still use the store but are not seeded or tracked"),
         ("CARGO_BUILD_RUSTC_WRAPPER", "overrides rustc-wrapper: builds still use the store but are not seeded or tracked"),
-        ("NOSTROMO_DISABLE", "disables seeding and tracking"),
+        ("NOSTROMO_DISABLE", "disables seeding and tracking (a configured rustc_wrapper still runs)"),
     ] {
         if std::env::var_os(var).is_some_and(|v| !v.is_empty()) {
             r.line(Level::Warn, format!("{var} is set in this environment and {what}"));
         }
+    }
+}
+
+/// `rustc_wrapper` from nostromo's config. A broken one never fails a build, so it only warns.
+fn check_chained_wrapper(r: &mut Report, cfg: &Config) {
+    let Some(w) = &cfg.rustc_wrapper else { return };
+    match util::find_program(w) {
+        None => r.line(Level::Warn, format!("rustc_wrapper = {} not found or not executable: builds run rustc without it", w.display())),
+        Some(p) if p.canonicalize().ok() == crate::wrapper::self_exe() => {
+            r.line(Level::Warn, format!("rustc_wrapper = {} is nostromo itself and has no effect; remove it from {}", w.display(), cfg.path.display()));
+        }
+        Some(p) => r.line(Level::Ok, format!("rustc_wrapper = {} (runs after nostromo)", p.display())),
     }
 }
 

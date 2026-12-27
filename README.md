@@ -34,6 +34,12 @@ nostromo gc --dry-run    # preview cleanup
 
 Before removing the binary, run `nostromo init --uninstall` to restore Cargo’s config.
 
+## Use with sccache
+
+Nostromo can run another rustc wrapper, such as sccache, after its own work. If Cargo's user config
+already names one, `nostromo init` keeps it running. Otherwise, set `rustc_wrapper = "sccache"` in
+`~/.config/nostromo/config.toml`. [Details](docs/USAGE.md#other-rustc-wrappers)
+
 ## Troubleshooting
 
 ### `nostromo: command not found`

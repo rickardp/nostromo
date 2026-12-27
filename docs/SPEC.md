@@ -62,7 +62,7 @@ otherwise the CLI.
 
 | Part | Role |
 |---|---|
-| wrapper | Probe hook: resolve workspace, record, seed. Compile hook: LRU marker, watchdog trigger. Always ends in `exec rustc` |
+| wrapper | Probe hook: resolve workspace, record, seed. Compile hook: LRU marker, watchdog trigger. Always ends in `exec rustc`, through `rustc_wrapper` if configured |
 | build-triggered maintenance | Cargo wrapper starts `nostromo gc --auto`: free-space watchdog, accounting, `max_size` |
 | CLI | `init`, `doctor`, `status`, `gc` |
 
@@ -87,8 +87,14 @@ nostromo's job.
 
 ## The wrapper
 
-Everything is best effort and ends in `exec rustc`; a panic hook also execs rustc. Skipped
-entirely with `NOSTROMO_DISABLE=1` or inside nostromo's own nested cargo runs (`NOSTROMO_ACTIVE`).
+Everything is best effort and ends in `exec rustc`; a panic hook also execs rustc. The hooks are
+skipped with `NOSTROMO_DISABLE=1` or inside nostromo's own nested cargo runs (`NOSTROMO_ACTIVE`).
+
+**Chained wrapper.** With `rustc_wrapper` configured, the last step is
+`exec <rustc_wrapper> <rustc> <args>` for every call, probes included. If that cannot start, rustc
+runs directly. `NOSTROMO_CHAINED=1` is set for the wrapper; a nostromo that sees it runs rustc
+directly, so a wrapper leading back to nostromo cannot loop. See
+[ADR-004](adrs/004-chain-any-rustc-wrapper.md).
 
 **Probe hook.** Cargo runs `rustc - --crate-name ___ --print=…` through the wrapper only when the
 build-dir has no `.rustc_info.json` cache: a new or evicted build-dir, or a new toolchain. This
@@ -251,9 +257,11 @@ Every key is optional.
 | `keep_recent` | `2` | Most recently used build-dirs that are never evicted, even under `min_free_space` |
 | `min_eviction_gain` | `100MB` | Skip evicting a build-dir that would free less than this (clones share blocks) |
 | `store` | `~/Library/Caches/nostromo` | Root of everything nostromo manages. Changing it needs `nostromo init` again |
+| `rustc_wrapper` | none | Another rustc wrapper to run after nostromo: an absolute path or a name on `PATH` |
 
 Environment variables:
-- `NOSTROMO_DISABLE=1`: the wrapper only execs rustc (the build-dir stays in the store).
+- `NOSTROMO_DISABLE=1`: no hooks; the wrapper only execs rustc, through `rustc_wrapper` if configured
+  (the build-dir stays in the store).
 - `NOSTROMO_CONFIG`, `NOSTROMO_STORE`: override the config file and store.
 - `NOSTROMO_DEBUG=1`: explicitly opt into wrapper diagnostics on stderr (hook errors, recovery,
   seeding notices and stored warnings). Without this opt-in, Nostromo adds no output to stdout,
@@ -282,12 +290,13 @@ The store root gets `.metadata_never_index`.
 
 - **`nostromo init [--store <dir>] [--allow-no-cow]`**: writes the store to the nostromo config (with `--store`),
   creates the store, edits Cargo's user config (marked block; an existing `build-dir` is commented
-  out; an existing `rustc-wrapper` aborts with an explanation).
+  out; an existing `rustc-wrapper` is too, and becomes `rustc_wrapper` unless that is already set).
   Does not request additional permissions or configure Time Machine.
-- **`nostromo init --uninstall`**: removes the block (restoring commented-out lines). The store
+- **`nostromo init --uninstall`**: removes the block (restoring commented-out lines, and dropping
+  `rustc_wrapper` if Cargo's restored config names the same wrapper). The store
   is left in place.
 - **`nostromo doctor`** checks: Cargo ≥ 1.91; the Cargo config carries the right `build-dir` and
-  an existing `rustc-wrapper`; environment overrides; what `cargo metadata` actually resolves;
+  an existing `rustc-wrapper`; a runnable `rustc_wrapper`; environment overrides; what `cargo metadata` actually resolves;
   CoW/basic mode and explicit macOS consent; free space.
 - **`nostromo status [--scan]`**: footprint against `max_size`, free space against
   `min_free_space`, pending warnings, build-dirs by last use (in use / orphan).
@@ -299,8 +308,9 @@ The store root gets `.metadata_never_index`.
 
 | Area | How |
 |---|---|
-| Unit | Config parsing, Cargo-config editing (idempotent, restores user lines, refuses foreign wrappers), fix-up rewrite, LRU ordering, wrapper argument detection |
+| Unit | Config parsing, Cargo-config editing (idempotent, restores user lines, takes over existing wrappers), fix-up rewrite, LRU ordering, wrapper argument detection |
 | Integration (real cargo) | `wrapper_build`: init into a fake HOME, cold build, seeding, eviction to a skeleton, refill, uninstall. `seed_lab` (ignored): editable-source correctness oracle on stable and nightly layouts |
+| Chained wrapper | `wrapper_chain`: pass-through, fallback, loops, adoption by `init` with real cargo |
 | Eviction | Synthetic stores: order, busy locks, keep_recent, min_idle, clone groups, dry run |
 | Fixtures | Synthetic Rust workspaces in `tests/fixtures/workspace`; no workload snapshots or local receipts |
 

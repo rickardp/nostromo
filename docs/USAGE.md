@@ -13,8 +13,8 @@ build-dir = "~/Library/Caches/nostromo/build/{workspace-path-hash}"   # expanded
 rustc-wrapper = "~/.cargo/bin/nostromo"                                # expanded
 ```
 
-An existing `build-dir` line is commented out; `nostromo init --uninstall` removes nostromo's lines
-and restores it. Uninstall before deleting the binary: while the config points at a missing
+Existing `build-dir` and `rustc-wrapper` lines are commented out; `nostromo init --uninstall` removes
+nostromo's lines and restores them. An existing wrapper keeps running, [chained after nostromo](#other-rustc-wrappers). Uninstall before deleting the binary: while the config points at a missing
 `rustc-wrapper`, every cargo build fails.
 
 Cleanup is triggered by Cargo builds, using their existing permission context. No background service,
@@ -38,8 +38,27 @@ nostromo gc --dry-run    # what eviction would remove
 
 Per command: `NOSTROMO_DISABLE=1 cargo …` skips seeding and tracking (the build-dir stays in the
 store); `CARGO_BUILD_BUILD_DIR=… cargo …` builds elsewhere entirely. A `RUSTC_WRAPPER` set in the
-environment (e.g. sccache) replaces nostromo's wrapper: builds still use the store, without
-seeding or tracking.
+environment or a project's Cargo config replaces nostromo's wrapper: builds still use the store,
+without seeding or tracking.
+
+## Other rustc wrappers
+
+Nostromo can run one other wrapper, such as sccache, after its own work:
+
+```toml
+# ~/.config/nostromo/config.toml
+rustc_wrapper = "sccache"    # a name on PATH, or an absolute path
+```
+
+`nostromo init` sets this for you if Cargo's user config already names a wrapper. Any program that
+Cargo accepts as `rustc-wrapper` works; nostromo passes each call through unchanged. If the wrapper
+cannot be started, rustc runs directly and `nostromo doctor` warns. If it starts and then fails, the
+build fails, as it would without nostromo. `NOSTROMO_DISABLE=1` does not turn it off.
+
+The wrapper's own rules still apply. For example, sccache fails builds that set
+`CARGO_INCREMENTAL=1` unless `SCCACHE_ALLOW_INCREMENTAL=1` is also set, and its cache has its own
+size limit, outside nostromo's `max_size`. Remove `rustc_wrapper` before downgrading to nostromo
+0.1.2 or older.
 
 ## Cleanup scope
 
@@ -79,6 +98,7 @@ artifacts remain visible as `orphan (unknown)`.
 | `min_idle` | `10m` before `max_size` may evict a build-dir |
 | `keep_recent` | `2` most recently used build-dirs, never evicted |
 | `min_eviction_gain` | `100MB`: skip build-dirs whose eviction would free less |
+| `rustc_wrapper` | none; [another wrapper](#other-rustc-wrappers) to run after nostromo |
 
 Changing `store` needs `nostromo init` again (it is part of the Cargo config).
 

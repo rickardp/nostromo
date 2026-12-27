@@ -1,5 +1,6 @@
 //! `build.rustc-wrapper`: Cargo runs `nostromo <rustc> <args...>` for every rustc invocation,
-//! including its target-info probe. Everything here is best effort and ends in `exec rustc`: a
+//! including its target-info probe. Everything here is best effort and ends in `exec rustc`, or
+//! in `exec <rustc_wrapper> <rustc> <args...>` when another wrapper is configured (ADR-004): a
 //! bug in nostromo must never fail a build.
 //!
 //! - Probe (`rustc - --crate-name ___ --print=...`): Cargo runs it only when the build-dir has no
@@ -26,6 +27,10 @@ use std::process::{Command, Stdio};
 /// Rate limit for touching `.nostromo-used` and for starting `gc --auto`.
 const EVERY_SECS: u64 = 30;
 
+/// Set for the chained wrapper and everything it runs. A nostromo that sees it was reached
+/// through its own chain and runs rustc directly, so no configuration can loop.
+const CHAINED: &str = "NOSTROMO_CHAINED";
+
 /// `nostromo <path-to-rustc-or-driver> ...`: argv[1] is a path or a rustc/clippy driver name.
 pub fn is_wrapper_invocation(args: &[OsString]) -> bool {
     let Some(a) = args.get(1).and_then(|a| a.to_str()) else { return args.len() > 1 };
@@ -50,16 +55,28 @@ pub fn main(args: Vec<OsString>) -> ! {
             std::process::exit(127);
         }));
     }
-    if !env_flag("NOSTROMO_DISABLE") && !env_flag("NOSTROMO_ACTIVE") {
-        hook(&rest);
+    if !env_flag("NOSTROMO_ACTIVE") && !env_flag(CHAINED) {
+        match Config::load() {
+            Ok(cfg) => {
+                if !env_flag("NOSTROMO_DISABLE") {
+                    hook(&cfg, &rest);
+                }
+                if let Some(w) = &cfg.rustc_wrapper {
+                    // Returns only if the wrapper could not be started. Once it runs, its result
+                    // is the build's result: a failure may be a genuine compile error.
+                    let e = Command::new(w).arg(&tool).args(&rest).env(CHAINED, "1").exec();
+                    debug(&format!("cannot run rustc_wrapper {}: {e}; running rustc directly", w.display()));
+                }
+            }
+            Err(e) => debug(&format!("config: {e}")),
+        }
     }
     let e = Command::new(&tool).args(&rest).exec();
     eprintln!("nostromo: cannot run {}: {e}", tool.to_string_lossy());
     std::process::exit(127);
 }
 
-fn hook(rest: &[OsString]) {
-    let Ok(cfg) = Config::load() else { return };
+fn hook(cfg: &Config, rest: &[OsString]) {
     let store = Store::new(cfg.store.clone());
     if is_probe(rest) {
         if let Err(e) = probe_hook(&store) {
